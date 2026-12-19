@@ -1,10 +1,10 @@
 name: Daemon CI
 
-# 校验本仓：服务端栈必须恰为 db + host + web（verifier 不随服务端交付）；用户端
-# verifier 的唯一定义必须只能拿到自己那一个只读令牌文件；凭据引导必须只产出 Host
-# 管理令牌、首启打印一次。控制台镜像必须能构建并跑起来。host 镜像的构建放在单独
-# job，由仓库变量 PROOFMESH_BUILD_HOST_IMAGE 控制——引擎侧迁移入口就绪前它的入口
-# 步骤无法端到端验证。
+# 校验本仓：服务端栈必须恰为 db + host + web（用户端 verifier 的部署定义不在这里，
+# 由 proofmesh-client 的 deploy/verifier/ 持有）；凭据引导必须只产出 Host 管理令牌、
+# 首启打印一次，且从创建起就是 0600。控制台镜像必须能构建并跑起来。host 镜像的构建
+# 放在单独 job，由仓库变量 PROOFMESH_BUILD_HOST_IMAGE 控制——引擎侧迁移入口就绪前它
+# 的入口步骤无法端到端验证。
 
 on:
   push:
@@ -43,9 +43,6 @@ jobs:
           for name in ("db", "web"):
               assert not mounted[name], f"{name} must not mount the Host state volume"
           text = json.dumps(doc)
-          # 服务端栈不交付 verifier：不出现 verifier 镜像档位，也没有 verifier 令牌挂载
-          assert "PROOFMESH_IMAGE_TIER" not in text, "server stack must not ship verifier settings"
-          assert "/run/proofmesh/token" not in text, "server stack must not mount a verifier token"
           # host 健康检查必须带 Bearer（同容器内读 host.token）
           assert "Authorization: Bearer" in text, "host healthcheck must authenticate"
           # 首启提示的控制台地址来自 compose 透传的发布地址/绑定/端口
@@ -65,50 +62,6 @@ jobs:
           if docker compose config -q 2>/dev/null; then
             echo "compose must refuse to render without POSTGRES_PASSWORD"; exit 1
           fi
-      - name: verifier 独立部署只挂自己的只读令牌文件
-        run: |
-          PROOFMESH_VERIFIER_IMAGE=example.invalid/verifier:ci \
-            docker compose -f compose.verifier.yml config --format json > /tmp/verifier.json
-          python3 - /tmp/verifier.json <<'PY'
-          import json, sys
-          doc = json.load(open(sys.argv[1]))
-          assert list(doc["services"]) == ["verifier"], list(doc["services"])
-          svc = doc["services"]["verifier"]
-          # 只有那一个只读令牌文件：没有 state 卷，也没有任何具名卷
-          assert not doc.get("volumes"), doc.get("volumes")
-          mounts = svc.get("volumes", [])
-          assert len(mounts) == 1, mounts
-          mount = mounts[0]
-          assert mount["type"] == "bind", mount
-          assert mount["target"] == "/run/proofmesh/token", mount
-          assert mount["read_only"] is True, mount
-          assert "state" not in json.dumps(doc), "verifier must not reference the Host state volume"
-          command = svc["command"]
-          assert "--token-file" in command, command
-          assert command[command.index("--token-file") + 1] == "/run/proofmesh/token", command
-          print("verifier: single read-only token file, no Host volume")
-          PY
-      - name: verifier 容器（UID 1000）里看不到 host.token
-        run: |
-          dir="$(mktemp -d)"
-          printf 'ci-verifier-token\n' > "$dir/verifier.token"
-          chmod 600 "$dir/verifier.token"
-          # 令牌文件属主必须是容器内跑 Worker 的 UID（1000）；用一次性容器改属主，
-          # 宿主机侧不需要 sudo。
-          docker run --rm -v "$dir:/seed" alpine:3.20 chown 1000:1000 /seed/verifier.token
-          # 只挂令牌文件：容器内没有 /state，也不存在任何 host.token
-          docker run --rm -u 1000:1000 \
-            --mount "type=bind,source=$dir/verifier.token,target=/run/proofmesh/token,readonly" \
-            alpine:3.20 sh -eu -c '
-              test "$(id -u)" = "1000"
-              test -r /run/proofmesh/token
-              test "$(cat /run/proofmesh/token)" = "ci-verifier-token"
-              test ! -e /state
-              if find / -xdev -name host.token -print -quit 2>/dev/null | grep -q .; then
-                echo "host.token leaked into the verifier container"; exit 1
-              fi
-              echo "verifier container sees only its own token"
-            '
       - name: entrypoint 与 bootstrap 静态检查
         run: |
           bash -n host/entrypoint.sh
@@ -159,8 +112,12 @@ jobs:
           grep -q '请立即保存' "$err1" || { echo "first run is missing the save-now notice"; exit 1; }
           grep -q '控制台地址：http://127.0.0.1:8788/admin' "$err1" || {
             echo "first run is missing the console address"; exit 1; }
-          grep -q '发放成员令牌与 verifier 令牌' "$err1" || {
-            echo "first run is missing the token-issuance guidance"; exit 1; }
+          grep -q '发放成员令牌' "$err1" || {
+            echo "first run is missing the member-token issuance guidance"; exit 1; }
+          # verifier 令牌由 proofmesh-client 的 worker enroll 生成，控制台不再发放
+          if grep -q 'verifier 令牌' "$err1"; then
+            echo "first run must not claim the console issues verifier tokens"; exit 1
+          fi
           if grep -F -q -- "$token" "$err2"; then
             echo "second run printed the token again"; exit 1
           fi
@@ -169,6 +126,8 @@ jobs:
           fi
           test ! -s "$err2" || { echo "second run must stay completely silent"; exit 1; }
           echo "bootstrap: host.token only, 0600, printed once"
+      - name: 权限回归（umask 022 下创建即 0600、失败无临时残留）
+        run: python tests/test_bootstrap_permissions.py
 
   image:
     runs-on: ubuntu-latest

@@ -4,8 +4,9 @@ Two layers are exercised:
 
 * ``host/bootstrap.py`` directly — a fresh state directory must print the token
   on a line of its own exactly once, together with the save-now hint, the console
-  address and the "issue member/verifier tokens in the console" instruction; a
-  second run must be completely silent;
+  address and the "issue member tokens in the console" instruction, and must never
+  claim that the console issues verifier tokens; a second run must be completely
+  silent;
 * the real entrypoint with a Compose-rendered ``host`` environment — the console
   address must follow ``PROOFMESH_PUBLIC_URL`` → ``PROOFMESH_ORIGIN`` →
   ``PROOFMESH_BIND`` + ``PROOFMESH_PORT`` and fall back to
@@ -86,7 +87,10 @@ class BootstrapNoticeTests(unittest.TestCase):
         # ... together with the save-now hint, the console address and the next step.
         self.assertIn("请立即保存，之后不会再次显示", result.stderr)
         self.assertIn("控制台地址：http://127.0.0.1:8181/admin", result.stderr)
-        self.assertIn("发放成员令牌与 verifier 令牌", result.stderr)
+        self.assertIn("发放成员令牌", result.stderr)
+        # The verifier token comes from ``proofmesh-client``'s ``worker enroll``, so
+        # the console notice must not promise to issue it.
+        self.assertNotIn("verifier 令牌", result.stderr)
 
         # One artefact only, with the modes the credential model promises.
         self.assertEqual(sorted(path.name for path in state.iterdir()), ["host.token"])

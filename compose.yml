@@ -1,6 +1,6 @@
 name: proofmesh
 
-# 服务端一键栈：db + host + web 三个服务。verifier 不随本栈交付。
+# 服务端一键栈：db + host + web 三个服务。用户端 verifier 不随本栈交付。
 #
 #   cp .env.example .env
 #   docker compose up -d
@@ -8,9 +8,8 @@ name: proofmesh
 # 外接数据库：设置 PROOFMESH_DATABASE_URL，用 `docker compose up -d host web` 跳过 db，
 # 不另设 overlay 文件。
 #
-# verifier 属于另一侧：需要验证算力的节点在自己的机器上按 compose.verifier.yml 独立
-# 起容器，自带管理员发放的令牌。本文件不 include 它，Host 的 state 卷也永远不挂给
-# 任何其它服务。
+# 用户端 verifier 属于另一侧：它的部署定义在 proofmesh-client 的 deploy/verifier/，
+# 本文件不含、也不 include 它。Host 的 state 卷永远不挂给任何其它服务。
 
 services:
   db:

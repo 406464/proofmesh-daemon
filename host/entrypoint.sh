@@ -43,7 +43,8 @@ python -m proofmesh.cli db-init --database-url "$PROOFMESH_DATABASE_URL"
 #    团队凭据失效）。首次生成时 bootstrap 会把令牌和控制台地址一起打印到 stderr 一次：
 #    控制台地址取 PROOFMESH_PUBLIC_URL / PROOFMESH_ORIGIN，否则由 web 发布的
 #    PROOFMESH_BIND + PROOFMESH_PORT 推导（推导不出则提示 docker compose port web 8080）。
-#    成员令牌与 verifier 令牌都由管理员在控制台发放，本机不生成、不落盘、不写名册。
+#    成员令牌由管理员在控制台发放；verifier 令牌由 proofmesh-client 的 worker enroll
+#    生成。本机不生成、不落盘、不写名册。
 say "==> bootstrapping the Host token"
 python /opt/proofmesh/host/bootstrap.py --state-dir "$state"
 

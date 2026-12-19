@@ -11,8 +11,8 @@ Everything else is deliberately absent:
   looking its hash up in ``member_tokens``, so a static file would be a second,
   weaker copy of the same authority;
 * no minted verifier token — a verifier is a separate deployment on a separate
-  machine, and its token is issued by an administrator and placed by the
-  operator in the verifier's own secret file, never in this directory.
+  machine, and its token is generated there by ``proofmesh-client``'s
+  ``worker enroll``; it never lives in this directory.
 
 The token is printed to stderr exactly once, at the moment it is generated, and
 that single notice also carries the console URL the administrator needs next:
@@ -43,12 +43,46 @@ HOST_TOKEN = "host.token"
 TOKEN_BYTES = 32
 
 
+def _create_private(path: Path) -> int:
+    """Create ``path`` owner-only and return its open descriptor.
+
+    ``os.open`` is asked for 0600 *and* the descriptor is ``fchmod``-ed before the
+    first byte is written. The mode passed to ``os.open`` is masked by the process
+    umask, so relying on it alone would leave a window under the usual 022 (CI and
+    a direct ``python host/bootstrap.py`` run); ``fchmod`` is not masked, so the
+    file is 0600 from creation however the caller was started.
+    """
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(descriptor, 0o600)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
 def _write_private(path: Path, text: str) -> None:
-    """Write ``text`` to ``path`` atomically, never leaving it group/world readable."""
+    """Write ``text`` to ``path`` atomically, never leaving it group/world readable.
+
+    The temporary file is *created* 0600 instead of being created and then
+    tightened: with a caller umask of 022, ``Path.write_text`` would expose the
+    token bytes as 0644 between the create and the ``chmod``.
+    """
     temporary = path.with_name("." + path.name + ".tmp")
-    temporary.write_text(text, encoding="utf-8")
-    os.chmod(temporary, 0o600)
-    os.replace(temporary, path)
+    try:
+        descriptor = _create_private(temporary)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                descriptor = -1  # the stream owns the descriptor from here on
+                stream.write(text)
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+        os.replace(temporary, path)
+    finally:
+        # After a successful ``os.replace`` the temporary name no longer exists,
+        # so this only removes leftovers from a failed run and never the target.
+        temporary.unlink(missing_ok=True)
 
 
 def ensure_host_token(state: Path) -> tuple[Path, str | None]:
@@ -57,7 +91,10 @@ def ensure_host_token(state: Path) -> tuple[Path, str | None]:
     ``freshly_minted`` is the plaintext token only on the run that generated it;
     every later run returns ``None`` so nothing can print it again.
     """
-    state.mkdir(parents=True, exist_ok=True)
+    # ``mode`` is applied when the directory is created, so a fresh state
+    # directory never exists as 0755; the chmod keeps tightening a directory the
+    # caller supplied (an operator's bind mount), exactly as before.
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(state, 0o700)
 
     path = state / HOST_TOKEN
@@ -106,7 +143,7 @@ def first_run_message(path: Path, token: str, base_url: str | None) -> str:
     else:
         lines.append(f"    控制台地址：{base_url.rstrip('/')}/admin")
     lines.extend([
-        "    用该令牌登录控制台，在 /admin 发放成员令牌与 verifier 令牌（本机不再生成任何令牌）。",
+        "    用该令牌登录控制台，在 /admin 发放成员令牌（本机不再生成任何令牌）。",
         "",
     ])
     return "\n".join(lines) + "\n"

@@ -2,8 +2,6 @@
 .env
 .env.*
 !.env.example
-# verifier 独立部署的令牌文件（compose.verifier.yml 的默认 source）
-verifier.token
 
 # Build output
 dist/
