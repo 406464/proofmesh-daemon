@@ -1,15 +1,15 @@
 name: proofmesh
 
-# 服务端一键栈：db + host + web 三个服务。用户端 verifier 不随本栈交付。
+# 服务端栈：db + host + web。镜像构建步骤见 README。
 #
-#   cp .env.example .env
+#   cp .env.example .env  # 首次配置后填写镜像和数据库口令
 #   docker compose up -d
 #
-# 外接数据库：设置 PROOFMESH_DATABASE_URL，用 `docker compose up -d host web` 跳过 db，
-# 不另设 overlay 文件。
+# 外接数据库时另设 PROOFMESH_DATABASE_URL，保留本地 POSTGRES_PASSWORD 以通过配置校验。
+# 用 `docker compose up -d --no-deps host web` 跳过 db，详见 README。
 #
-# 用户端 verifier 属于另一侧：它的部署定义在 proofmesh-client 的 deploy/verifier/，
-# 本文件不含、也不 include 它。Host 的 state 卷永远不挂给任何其它服务。
+# 默认三服务不含独立草稿服务。志愿者按 README 确认站点支持后，使用 Client v3 安装器菜单 4。
+# state 卷仅挂给 Host，拥有 Docker 管理权限的用户仍可访问。
 
 services:
   db:
@@ -27,7 +27,6 @@ services:
       timeout: 5s
       retries: 10
       start_period: 10s
-    # 外接库时整个服务不参与：`docker compose up -d host web` 即可。
 
   host:
     image: ${PROOFMESH_HOST_IMAGE:?set PROOFMESH_HOST_IMAGE to a daemon-host image tag}
@@ -37,13 +36,15 @@ services:
         condition: service_healthy
     environment:
       PROOFMESH_DATABASE_URL: ${PROOFMESH_DATABASE_URL:-postgresql://${POSTGRES_USER:-proofmesh}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-proofmesh}}
+      PROOFMESH_DB_WAIT_SECONDS: ${PROOFMESH_DB_WAIT_SECONDS:-60}
       PROOFMESH_STATE_DIR: /state
       PROOFMESH_CLIENT_ARTIFACTS_DIR: /artifacts
       # 控制面只监听容器网络，TLS 与对外域名由 web/边缘处理。
       PROOFMESH_RUST_BIND: 0.0.0.0:8788
       PROOFMESH_RUST_ALLOW_PUBLIC_BIND: "1"
-      PROOFMESH_RUST_ROUTES: ${PROOFMESH_RUST_ROUTES:-health,runtime,live,tiers,notices,tasks,metrics,verifiers,mcp,planner}
-      PROOFMESH_RUST_CLIENT_ARTIFACTS: "true"
+      PROOFMESH_RUST_ROUTES: ${PROOFMESH_RUST_ROUTES:-health,runtime,live,tiers,notices,tasks,metrics,mcp,planner}
+      # 当前 Web 只托管控制台。仅在站点实际提供客户端安装包后开启。
+      PROOFMESH_RUST_CLIENT_ARTIFACTS: ${PROOFMESH_RUST_CLIENT_ARTIFACTS:-false}
       PROOFMESH_ORIGIN: ${PROOFMESH_ORIGIN:-}
       # 首启提示使用显式地址，或使用下方 web 服务发布的地址和端口。
       PROOFMESH_PUBLIC_URL: ${PROOFMESH_PUBLIC_URL:-}
@@ -55,11 +56,8 @@ services:
       - state:/state
       - artifacts:/artifacts:ro
     healthcheck:
-      # 带 Bearer：开启凭据后 /api/health 需要鉴权；该端点不受 drain 门限影响，
-      # 因此排空中的 Host 仍然健康。令牌与校验方同容器，不跨容器读。
-      test:
-        - "CMD-SHELL"
-        - 'wget -q -O /dev/null --header="Authorization: Bearer $$(cat /state/host.token)" http://127.0.0.1:8788/api/health'
+      # 容器内读取 Host 令牌并直连本机，凭据不进入命令行或其他服务。
+      test: ["CMD", "python", "/opt/proofmesh/host/healthcheck.py"]
       interval: 10s
       timeout: 5s
       retries: 5

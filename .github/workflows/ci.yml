@@ -1,10 +1,7 @@
 name: Daemon CI
 
-# 校验本仓：服务端栈必须恰为 db + host + web（用户端 verifier 的部署定义不在这里，
-# 由 proofmesh-client 的 deploy/verifier/ 持有）；凭据引导必须只产出 Host 管理令牌、
-# 首启打印一次，且从创建起就是 0600。控制台镜像必须能构建并跑起来。host 镜像的构建
-# 放在单独 job，由仓库变量 PROOFMESH_BUILD_HOST_IMAGE 控制——引擎侧迁移入口就绪前它
-# 的入口步骤无法端到端验证。
+# 校验服务端的 db、host、web 三服务以及 Host 私有凭据。
+# 在两种原生架构上构建临时镜像并验证完整栈。此工作流不发布镜像。
 
 on:
   push:
@@ -19,6 +16,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: 忽略本地引导文件和旧版 verifier 凭据
+        run: |
+          for path in verifier.token legacy/verifier.token state/host.token state/.host.token.tmp state/.host.token.example.tmp; do
+            git check-ignore -q --no-index -- "$path"
+          done
       - name: 服务端栈恰为 db + host + web
         run: |
           cp .env.example .env
@@ -31,6 +33,7 @@ jobs:
           docker compose config --format json > /tmp/resolved.json
           python3 - /tmp/resolved.json <<'PY'
           import json, sys
+          from pathlib import PurePosixPath
           doc = json.load(open(sys.argv[1]))
           services = doc["services"]
           assert set(services) == {"db", "host", "web"}, sorted(services)
@@ -42,9 +45,23 @@ jobs:
           assert [v["target"] for v in mounted["host"]] == ["/state"], mounted["host"]
           for name in ("db", "web"):
               assert not mounted[name], f"{name} must not mount the Host state volume"
-          text = json.dumps(doc)
-          # host 健康检查必须带 Bearer（同容器内读 host.token）
-          assert "Authorization: Bearer" in text, "host healthcheck must authenticate"
+          # 检查旧版 verifier 设置与参与者凭据，保留 Host 对独立验证服务的配置能力。
+          forbidden_env = {
+              "PROOFMESH_IMAGE_TIER", "PROOFMESH_VERIFIER_IMAGE",
+              "PROOFMESH_VERIFIER_TOKEN_FILE", "PROOFMESH_VERIFIER_TOKEN",
+              "PM_VERIFY_WORKER_TOKEN", "PM_DRAFT_PAT", "PROOFMESH_RUST_HOST_TOKEN",
+              "PROOFMESH_TOKEN", "PROOFMESH_RUST_MEMBER_TOKENS",
+          }
+          for name, service in services.items():
+              for volume in service.get("volumes", []):
+                  for key in ("source", "target"):
+                      path = PurePosixPath(volume.get(key, ""))
+                      assert path.name not in {"verifier.token", "host.token", "tokens.json"}, name
+                      assert str(path) != "/run/proofmesh/token", name
+              unexpected = forbidden_env.intersection(service.get("environment", {}))
+              assert not unexpected, (name, sorted(unexpected))
+          probe = services["host"]["healthcheck"]["test"]
+          assert probe == ["CMD", "python", "/opt/proofmesh/host/healthcheck.py"]
           # 首启提示的控制台地址来自 compose 透传的发布地址/绑定/端口
           env = services["host"]["environment"]
           assert env["PROOFMESH_PUBLIC_URL"] == "", env["PROOFMESH_PUBLIC_URL"]
@@ -56,18 +73,23 @@ jobs:
           assert int(web_port["target"]) == 8080, web_port
           print("default stack: db host web; state is host-private")
           PY
-      - name: 缺少必填变量时必须拒绝启动
+      - name: 分别检查数据库口令和 Host 镜像的必填约束
         run: |
           cp .env.example .env
-          if docker compose config -q 2>/dev/null; then
+          if PROOFMESH_HOST_IMAGE=example.invalid/host:ci docker compose config -q 2>/dev/null; then
             echo "compose must refuse to render without POSTGRES_PASSWORD"; exit 1
+          fi
+          if POSTGRES_PASSWORD=ci-only docker compose config -q 2>/dev/null; then
+            echo "compose must refuse to render without PROOFMESH_HOST_IMAGE"; exit 1
           fi
       - name: entrypoint 与 bootstrap 静态检查
         run: |
           bash -n host/entrypoint.sh
-          python3 -m py_compile host/bootstrap.py
-      - name: 首次启动提示（令牌一次 + 控制台地址）
-        run: python3 tests/test_first_run_notice.py
+          python3 -m py_compile host/bootstrap.py host/healthcheck.py tests/smoke_stack.py
+      - name: 原生迁移、首次启动提示与健康检查
+        run: |
+          python3 tests/test_first_run_notice.py
+          python3 tests/test_healthcheck.py
 
   bootstrap:
     runs-on: ubuntu-latest
@@ -112,9 +134,9 @@ jobs:
           grep -q '请立即保存' "$err1" || { echo "first run is missing the save-now notice"; exit 1; }
           grep -q '控制台地址：http://127.0.0.1:8788/admin' "$err1" || {
             echo "first run is missing the console address"; exit 1; }
-          grep -q '发放成员令牌' "$err1" || {
-            echo "first run is missing the member-token issuance guidance"; exit 1; }
-          # verifier 令牌由 proofmesh-client 的 worker enroll 生成，控制台不再发放
+          grep -q '管理已有成员令牌' "$err1" || {
+            echo "first run is missing the member-token management guidance"; exit 1; }
+          # 独立草稿节点由 Client v3 在用户设备上授权
           if grep -q 'verifier 令牌' "$err1"; then
             echo "first run must not claim the console issues verifier tokens"; exit 1
           fi
@@ -130,67 +152,63 @@ jobs:
         run: python tests/test_bootstrap_permissions.py
 
   image:
-    runs-on: ubuntu-latest
+    name: stack (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           path: daemon
+          persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: ProofMesh-org/proofmesh-web
           ref: dev
           path: web-src
-      - uses: docker/setup-buildx-action@v3
-      - name: 构建控制台镜像（amd64，不推送）
-        uses: docker/build-push-action@v6
+          persist-credentials: false
+      - uses: actions/checkout@v4
         with:
-          context: web-src
-          file: daemon/web/Dockerfile
-          platforms: linux/amd64
-          load: true
-          tags: proofmesh-daemon:ci
-          build-args: |
-            DAEMON_VERSION=ci
-            WEB_VERSION=ci
-            WEB_COMMIT=ci
+          repository: ProofMesh-org/ProofMesh
+          ref: 120c92f0053fba1040dfe200c4a6f2631e2a315b  # Engine 4.0.0
+          path: engine-src
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: 构建控制台镜像
+        run: |
+          docker buildx build --load --file daemon/web/Dockerfile \
+            --build-arg DAEMON_VERSION="$GITHUB_SHA" \
+            --build-arg WEB_VERSION=ci --build-arg WEB_COMMIT="$(git -C web-src rev-parse HEAD)" \
+            --tag proofmesh-daemon:ci web-src
       - name: 镜像必须提供控制台、SPA 回退与 API 反代
         run: |
           docker run -d --rm --name daemon-ci -p 127.0.0.1:18080:8080 \
             -e PROOFMESH_UPSTREAM=127.0.0.1:9 proofmesh-daemon:ci
+          trap 'docker rm -f daemon-ci >/dev/null 2>&1 || true' EXIT
           for attempt in $(seq 1 20); do
             code="$(curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/healthz || true)"
             [ "$code" = "200" ] && break
             sleep 1
           done
+          test "$code" = "200"
           test "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/)" = "200"
           test "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/deep/route)" = "200"
           # 上游不可达时 API 必须是 502，而不是把 SPA 当成兜底页面返回
           test "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/health)" = "502"
-          docker rm -f daemon-ci
-
-  host-image:
-    # 引擎侧迁移入口就绪前，入口步骤无法端到端验证；翻仓库变量即可启用。
-    if: ${{ vars.PROOFMESH_BUILD_HOST_IMAGE == 'true' }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: daemon
-      - uses: actions/checkout@v4
-        with:
-          repository: ProofMesh-org/ProofMesh
-          ref: dev
-          path: engine-src
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/build-push-action@v6
-        with:
-          context: engine-src
-          file: daemon/host/Dockerfile
-          build-contexts: |
-            daemon=daemon
-          platforms: linux/amd64
-          load: true
-          tags: proofmesh-daemon:host-ci
-          build-args: |
-            DAEMON_VERSION=ci
-            ENGINE_COMMIT=ci
+      - name: 构建原生 Host 镜像
+        run: |
+          docker buildx build --load --file daemon/host/Dockerfile \
+            --build-context daemon=./daemon \
+            --build-arg DAEMON_VERSION="$GITHUB_SHA" \
+            --build-arg ENGINE_COMMIT="$(git -C engine-src rev-parse HEAD)" \
+            --tag proofmesh-daemon:host-ci engine-src
+      - name: PostgreSQL 16、Host 和控制台冷启动与重建
+        env:
+          PROOFMESH_HOST_IMAGE: proofmesh-daemon:host-ci
+          PROOFMESH_WEB_IMAGE: proofmesh-daemon:ci
+        run: python3 daemon/tests/smoke_stack.py

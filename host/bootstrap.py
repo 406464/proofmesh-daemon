@@ -6,13 +6,11 @@ Host administrative credential. The Rust Host reads it from
 
 Everything else is deliberately absent:
 
-* no member roster — member credentials are issued by an administrator in the
-  console and stored in the database as hashes; the Host verifies a bearer by
-  looking its hash up in ``member_tokens``, so a static file would be a second,
-  weaker copy of the same authority;
+* no member roster — the Host manages member credentials in the database;
+  bootstrap only creates the Host administrative credential.
 * no minted verifier token — a verifier is a separate deployment on a separate
-  machine, and its token is generated there by ``proofmesh-client``'s
-  ``worker enroll``; it never lives in this directory.
+  machine; the v3 installer authorizes a draft device and its token never
+  lives in this directory.
 
 The token is printed to stderr exactly once, at the moment it is generated, and
 that single notice also carries the console URL the administrator needs next:
@@ -23,16 +21,18 @@ Docker selected a port range or an ephemeral port. A later start finds the file
 and stays silent: recreating a container must not rotate a credential the team
 is already using.
 
-The first-run marker of the previous model is gone with the roster it guarded:
-"already bootstrapped" is now simply "``host.token`` exists", and the only
-one-time output is the token notice (token + console address).
+Use a Host-owned Linux volume under a trusted parent. All bootstrap writers
+lock the directory before checking for an existing token. An invalid entry
+stops startup without replacing it. A valid entry is reused silently.
 """
 
 from __future__ import annotations
 
 import argparse
+import fcntl
 import os
 import secrets
+import stat
 import sys
 from pathlib import Path
 
@@ -43,71 +43,103 @@ HOST_TOKEN = "host.token"
 TOKEN_BYTES = 32
 
 
-def _create_private(path: Path) -> int:
-    """Create ``path`` owner-only and return its open descriptor.
-
-    ``os.open`` is asked for 0600 *and* the descriptor is ``fchmod``-ed before the
-    first byte is written. The mode passed to ``os.open`` is masked by the process
-    umask, so relying on it alone would leave a window under the usual 022 (CI and
-    a direct ``python host/bootstrap.py`` run); ``fchmod`` is not masked, so the
-    file is 0600 from creation however the caller was started.
-    """
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+def _open_state(state: Path) -> int:
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW
     try:
-        os.fchmod(descriptor, 0o600)
-    except BaseException:
-        os.close(descriptor)
-        raise
-    return descriptor
-
-
-def _write_private(path: Path, text: str) -> None:
-    """Write ``text`` to ``path`` atomically, never leaving it group/world readable.
-
-    The temporary file is *created* 0600 instead of being created and then
-    tightened: with a caller umask of 022, ``Path.write_text`` would expose the
-    token bytes as 0644 between the create and the ``chmod``.
-    """
-    temporary = path.with_name("." + path.name + ".tmp")
-    try:
-        descriptor = _create_private(temporary)
+        return os.open(state, os.O_RDONLY | flags)
+    except PermissionError:
+        # A restrictive umask may even remove owner read access. Linux O_PATH
+        # pins the directory without read permission, but cannot itself flock.
+        pinned = os.open(state, os.O_PATH | flags)
         try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                descriptor = -1  # the stream owns the descriptor from here on
-                stream.write(text)
+            if os.fstat(pinned).st_uid != os.geteuid():
+                raise
+            os.chmod(f"/proc/self/fd/{pinned}", 0o700)
+            return os.open(".", os.O_RDONLY | flags, dir_fd=pinned)
         finally:
-            if descriptor >= 0:
-                os.close(descriptor)
-        os.replace(temporary, path)
+            os.close(pinned)
+
+
+def _validate_existing(directory_fd: int) -> bool:
+    """Only a missing directory entry permits minting a credential."""
+    try:
+        descriptor = os.open(
+            HOST_TOKEN, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY,
+            dir_fd=directory_fd,
+        )
+    except FileNotFoundError:
+        return False
+    try:
+        info = os.fstat(descriptor)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != os.geteuid()):
+            raise ValueError("host.token must be a single-link regular file owned by this user")
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            try:
+                text = stream.read().decode("utf-8").removesuffix("\n")
+            except UnicodeDecodeError:
+                raise ValueError("host.token must be UTF-8") from None
+        if not text.strip() or not text.isprintable():
+            raise ValueError("host.token must contain one nonblank printable line")
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            os.fchmod(descriptor, 0o600)
+            os.fsync(descriptor)
+        return True
     finally:
-        # After a successful ``os.replace`` the temporary name no longer exists,
-        # so this only removes leftovers from a failed run and never the target.
-        temporary.unlink(missing_ok=True)
+        os.close(descriptor)
+
+
+def _write_private(directory_fd: int, token: str) -> None:
+    """Publish under the exclusive state lock held by all bootstrap writers."""
+    for _ in range(10):
+        temporary = f".{HOST_TOKEN}.{secrets.token_hex(12)}.tmp"
+        try:
+            descriptor = os.open(
+                temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600, dir_fd=directory_fd,
+            )
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise FileExistsError("could not allocate private temporary")
+
+    try:
+        try:
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8", closefd=False) as stream:
+                stream.write(token + "\n")
+                stream.flush()
+                os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        os.replace(temporary, HOST_TOKEN, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+    except BaseException:
+        try:
+            os.unlink(temporary, dir_fd=directory_fd)
+        except FileNotFoundError:
+            pass
+        raise
+    os.fsync(directory_fd)
 
 
 def ensure_host_token(state: Path) -> tuple[Path, str | None]:
-    """Create ``host.token`` when missing and return ``(path, freshly_minted)``.
-
-    ``freshly_minted`` is the plaintext token only on the run that generated it;
-    every later run returns ``None`` so nothing can print it again.
-    """
-    # ``mode`` is applied when the directory is created, so a fresh state
-    # directory never exists as 0755; the chmod keeps tightening a directory the
-    # caller supplied (an operator's bind mount), exactly as before.
-    state.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(state, 0o700)
-
-    path = state / HOST_TOKEN
-    if path.exists():
-        # Keep the existing credential byte for byte. Only re-tighten a mode a
-        # bind-mounted state directory might have widened; never rewrite content.
-        if path.stat().st_mode & 0o077:
-            os.chmod(path, 0o600)
-        return path, None
-
-    token = secrets.token_urlsafe(TOKEN_BYTES)
-    _write_private(path, token + "\n")
-    return path, token
+    """Return plaintext only to the process that created the credential."""
+    directory_fd = _open_state(state)
+    try:
+        if os.fstat(directory_fd).st_uid != os.geteuid():
+            raise PermissionError("Host state directory must be owned by this user")
+        os.fchmod(directory_fd, 0o700)
+        fcntl.flock(directory_fd, fcntl.LOCK_EX)
+        path = state / HOST_TOKEN
+        if _validate_existing(directory_fd):
+            return path, None
+        token = secrets.token_urlsafe(TOKEN_BYTES)
+        _write_private(directory_fd, token)
+        return path, token
+    finally:
+        os.close(directory_fd)
 
 
 def _console_base_url() -> str | None:
@@ -133,7 +165,7 @@ def first_run_message(path: Path, token: str, base_url: str | None) -> str:
         "==> 已生成 Host 管理令牌（首启，仅显示这一次）",
         token,
         "    请立即保存，之后不会再次显示。",
-        f"    文件：{path}（0600，仅 Host 容器可读）",
+        f"    文件：{path}（0600，请限制状态卷和首启日志的访问权限）",
     ]
     if base_url is None:
         lines.append(
@@ -143,7 +175,7 @@ def first_run_message(path: Path, token: str, base_url: str | None) -> str:
     else:
         lines.append(f"    控制台地址：{base_url.rstrip('/')}/admin")
     lines.extend([
-        "    用该令牌登录控制台，在 /admin 发放成员令牌（本机不再生成任何令牌）。",
+        "    启用管理接口（admin-control）后，可用该令牌在 /admin 管理已有成员令牌。",
         "",
     ])
     return "\n".join(lines) + "\n"

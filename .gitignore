@@ -2,6 +2,12 @@
 .env
 .env.*
 !.env.example
+# Local bootstrap runs can leave credentials or interrupted writes under the checkout.
+host.token
+.host.token.tmp
+.host.token.*.tmp
+# Existing checkouts can retain credentials from the retired verifier stack.
+verifier.token
 
 # Build output
 dist/
