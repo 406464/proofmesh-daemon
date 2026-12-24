@@ -114,12 +114,16 @@ def main():
         token = host("cat", "/state/host.token").strip()
         require(re.fullmatch(rb"[A-Za-z0-9_-]+", token), "missing or malformed Host token")
         require(previous is None or previous == token, "Host token changed on recreation")
-        logs = compose("Host logs", "logs", "--no-color", "host")
-        output = logs.stdout + logs.stderr
         expected = 1 if previous is None else 0
-        require(output.count(token) == expected, f"expected {expected} Host token disclosures")
-        require(output.count("已生成 Host 管理令牌".encode()) == expected,
-                f"expected {expected} first-run notices")
+        # 凭据只允许出现在 host 的首次启动提示里：web/db 以及重建后的任何服务日志都不得出现。
+        for service in ("host", "web", "db"):
+            logs = compose(f"{service} logs", "logs", "--no-color", service)
+            output = logs.stdout + logs.stderr
+            want = expected if service == "host" else 0
+            require(output.count(token) == want, f"expected {want} {service} token disclosures")
+            if service == "host":
+                require(output.count("已生成 Host 管理令牌".encode()) == want,
+                        f"expected {want} first-run notices")
         host("pm-host", "--check-migrations", timeout=30)
         check_web(int(port), token.decode("ascii"))
         return token
