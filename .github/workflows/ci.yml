@@ -15,7 +15,9 @@ jobs:
   compose:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: 忽略本地引导文件和旧版 verifier 凭据
         run: |
           for path in verifier.token legacy/verifier.token state/host.token state/.host.token.tmp state/.host.token.example.tmp; do
@@ -37,6 +39,7 @@ jobs:
           doc = json.load(open(sys.argv[1]))
           services = doc["services"]
           assert set(services) == {"db", "host", "web"}, sorted(services)
+          assert set(doc.get("volumes", {})) == {"db", "state"}, sorted(doc.get("volumes", {}))
           # Host 私有 state 卷只能出现在 host 里，且必须是 /state
           mounted = {
               name: [v for v in svc.get("volumes", []) if v.get("source") == "state"]
@@ -64,6 +67,9 @@ jobs:
           assert probe == ["CMD", "python", "/opt/proofmesh/host/healthcheck.py"]
           # 首启提示的控制台地址来自 compose 透传的发布地址/绑定/端口
           env = services["host"]["environment"]
+          assert env["PROOFMESH_CAPABILITIES"] == "core", env["PROOFMESH_CAPABILITIES"]
+          assert "PROOFMESH_RUST_ROUTES" not in env, "deprecated PROOFMESH_RUST_ROUTES must be removed"
+          assert "PROOFMESH_CLIENT_ARTIFACTS_DIR" not in env, "dead PROOFMESH_CLIENT_ARTIFACTS_DIR must be removed"
           assert env["PROOFMESH_PUBLIC_URL"] == "", env["PROOFMESH_PUBLIC_URL"]
           assert env["PROOFMESH_BIND"] == "127.0.0.1", env["PROOFMESH_BIND"]
           assert env["PROOFMESH_PORT"] == "8080", env["PROOFMESH_PORT"]
@@ -82,21 +88,29 @@ jobs:
           if POSTGRES_PASSWORD=ci-only docker compose config -q 2>/dev/null; then
             echo "compose must refuse to render without PROOFMESH_HOST_IMAGE"; exit 1
           fi
-      - name: entrypoint 与 bootstrap 静态检查
+      - name: 校验 release-pins.json 与静态检查
         run: |
+          jq -e '
+            (.schema_version == 1)
+            and ([.engine_commit, .web_commit, .verifier_commit, .client_commit]
+              | all(type == "string" and test("^[0-9a-f]{40}$")))
+          ' release-pins.json >/dev/null
           bash -n host/entrypoint.sh
-          python3 -m py_compile host/bootstrap.py host/healthcheck.py tests/smoke_stack.py tests/test_web_proxy.py
-      - name: 原生迁移、首次启动提示、健康检查与 Web 代理契约
+          python3 -m py_compile host/bootstrap.py host/healthcheck.py tests/*.py
+      - name: 原生迁移、首次启动提示、健康检查、Web 代理与发布固定契约
         run: |
           python3 tests/test_first_run_notice.py
           python3 tests/test_healthcheck.py
           python3 tests/test_web_proxy.py
+          python3 tests/test_release_pins.py
 
   bootstrap:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
       - name: 只产出 host.token（0600）、幂等、首启打印一次
@@ -163,23 +177,31 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: daemon
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - name: 读取 release-pins.json 中的固定提交
+        id: pins
+        run: |
+          set -euo pipefail
+          engine_commit="$(jq -er '.engine_commit | select(type == "string" and test("^[0-9a-f]{40}$"))' daemon/release-pins.json)"
+          web_commit="$(jq -er '.web_commit | select(type == "string" and test("^[0-9a-f]{40}$"))' daemon/release-pins.json)"
+          echo "engine_commit=${engine_commit}" >> "$GITHUB_OUTPUT"
+          echo "web_commit=${web_commit}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ProofMesh-org/proofmesh-web
-          ref: dev
+          ref: ${{ steps.pins.outputs.web_commit }}
           path: web-src
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ProofMesh-org/ProofMesh
-          ref: 120c92f0053fba1040dfe200c4a6f2631e2a315b  # Engine 4.0.0
+          ref: ${{ steps.pins.outputs.engine_commit }}
           path: engine-src
           persist-credentials: false
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: 构建控制台镜像
         run: |
           docker buildx build --load --file daemon/web/Dockerfile \

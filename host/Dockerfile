@@ -29,7 +29,7 @@ LABEL org.opencontainers.image.title="ProofMesh Host" \
 
 RUN useradd --uid 1000 --create-home --shell /usr/sbin/nologin proofmesh && \
     install -d -m 0700 -o proofmesh -g proofmesh /state && \
-    install -d -m 0755 /opt/proofmesh/host /artifacts
+    install -d -m 0755 /opt/proofmesh/host
 COPY --from=control-plane /src/rust/target/release/pm-host /usr/local/bin/pm-host
 COPY --from=daemon --chmod=0755 host/entrypoint.sh /usr/local/bin/proofmesh-host-entrypoint
 COPY --from=daemon --chmod=0644 host/bootstrap.py host/healthcheck.py /opt/proofmesh/host/

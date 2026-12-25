@@ -37,6 +37,7 @@ BASE_ENV = {
     key: value
     for key, value in os.environ.items()
     if not key.startswith(("PROOFMESH_", "POSTGRES_", "COMPOSE_"))
+    and key != "BASH_ENV"
 }
 
 
@@ -339,11 +340,15 @@ class ComposeRenderedNoticeTests(EntrypointFixture):
             self.assertEqual(configured[key], value)
 
     def test_admin_routes_require_explicit_opt_in(self):
-        key = "PROOFMESH_RUST_ROUTES"
-        defaults = [route.strip() for route in self.host_environment({})[key].split(",")]
+        key = "PROOFMESH_CAPABILITIES"
+        env = self.host_environment({})
+        self.assertNotIn("PROOFMESH_RUST_ROUTES", env)
+        self.assertNotIn("PROOFMESH_CLIENT_ARTIFACTS_DIR", env)
+        defaults = [cap.strip() for cap in env[key].split(",")]
+        self.assertEqual(defaults, ["core"])
         self.assertTrue({"admin", "admin-control"}.isdisjoint(defaults))
-        routes = ",".join([*defaults, "admin-control"])
-        self.assertEqual(self.host_environment({key: routes})[key], routes)
+        capabilities = ",".join([*defaults, "admin-control"])
+        self.assertEqual(self.host_environment({key: capabilities})[key], capabilities)
 
     def test_external_database_url_reaches_host_only(self):
         url = "postgresql://example.invalid/proofmesh"
