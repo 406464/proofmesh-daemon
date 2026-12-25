@@ -85,11 +85,12 @@ jobs:
       - name: entrypoint 与 bootstrap 静态检查
         run: |
           bash -n host/entrypoint.sh
-          python3 -m py_compile host/bootstrap.py host/healthcheck.py tests/smoke_stack.py
-      - name: 原生迁移、首次启动提示与健康检查
+          python3 -m py_compile host/bootstrap.py host/healthcheck.py tests/smoke_stack.py tests/test_web_proxy.py
+      - name: 原生迁移、首次启动提示、健康检查与 Web 代理契约
         run: |
           python3 tests/test_first_run_notice.py
           python3 tests/test_healthcheck.py
+          python3 tests/test_web_proxy.py
 
   bootstrap:
     runs-on: ubuntu-latest
@@ -185,21 +186,86 @@ jobs:
             --build-arg DAEMON_VERSION="$GITHUB_SHA" \
             --build-arg WEB_VERSION=ci --build-arg WEB_COMMIT="$(git -C web-src rev-parse HEAD)" \
             --tag proofmesh-daemon:ci web-src
-      - name: 镜像必须提供控制台、SPA 回退与 API 反代
+      - name: 镜像必须提供控制台、非 root 安全头、SPA 白名单与反代契约
         run: |
           docker run -d --rm --name daemon-ci -p 127.0.0.1:18080:8080 \
             -e PROOFMESH_UPSTREAM=127.0.0.1:9 proofmesh-daemon:ci
-          trap 'docker rm -f daemon-ci >/dev/null 2>&1 || true' EXIT
+          trap 'docker rm -f daemon-ci daemon-ci-verifier daemon-ci-ipv6 >/dev/null 2>&1 || true' EXIT
           for attempt in $(seq 1 20); do
             code="$(curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/healthz || true)"
             [ "$code" = "200" ] && break
             sleep 1
           done
           test "$code" = "200"
+          test "$(docker exec daemon-ci id -u)" = "1000"
           test "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/)" = "200"
-          test "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/deep/route)" = "200"
-          # 上游不可达时 API 必须是 502，而不是把 SPA 当成兜底页面返回
-          test "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/health)" = "502"
+          join_headers="$(curl -sS -m 5 -D - -o /dev/null http://127.0.0.1:18080/join)"
+          printf '%s\n' "$join_headers" | grep -Eqi '^HTTP/.* 200'
+          printf '%s\n' "$join_headers" | grep -Eqi '^cache-control:.*no-store'
+          printf '%s\n' "$join_headers" | grep -Eqi '^x-content-type-options:.*nosniff'
+          printf '%s\n' "$join_headers" | grep -Eqi '^x-frame-options:.*DENY'
+          printf '%s\n' "$join_headers" | grep -Eqi '^content-security-policy:'
+          if printf '%s\n' "$join_headers" | grep -Eqi '^server:'; then
+            echo "Server header must be stripped"; exit 1
+          fi
+          test "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/workbench/L-001)" = "200"
+          # 未知探针、内部接口与已下线路径必须 404，而非回退 SPA 或转发 Host
+          for p in /deep/route /openapi.json /metrics /internal/verifiers/quarantine /.well-known/oauth-authorization-server /client.pyz /client-bundle.json; do
+            test "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:18080${p}")" = "404"
+          done
+          # /auth/github/account 按 Accept 拆分：HTML GET -> SPA (200 + no-store + Vary: Accept)，非 HTML GET / POST -> Host (502)
+          acct_html="$(curl -sS -m 5 -D - -o /dev/null -H 'Accept: text/html' http://127.0.0.1:18080/auth/github/account)"
+          printf '%s\n' "$acct_html" | grep -Eqi '^HTTP/.* 200'
+          printf '%s\n' "$acct_html" | grep -Eqi '^cache-control:.*no-store'
+          printf '%s\n' "$acct_html" | grep -Eqi '^vary:.*Accept'
+          test "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H 'Accept: application/json' http://127.0.0.1:18080/auth/github/account)" = "502"
+          test "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18080/auth/github/account)" = "502"
+          # 上游不可达时 Host 路由必须是 502（含 /install.sh /install.ps1 与 /mcp）
+          for p in /api/health /mcp /install.sh /install.ps1 /auth/github/start; do
+            test "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:18080${p}")" = "502"
+          done
+          # 未配置 PROOFMESH_VERIFIER_UPSTREAM 时，所有 /v1/* 返回 JSON 404
+          for p in /v1/capacity /v1/runner-payload /v1/enroll /v1/draft/enroll; do
+            v1_out="$(curl -sS -m 5 -X POST -H 'Content-Type: application/json' -d '{}' -w '\n%{http_code}\n%{content_type}' "http://127.0.0.1:18080${p}")"
+            printf '%s\n' "$v1_out" | grep -q '"verifier_not_configured"'
+            printf '%s\n' "$v1_out" | grep -q '^404$'
+            printf '%s\n' "$v1_out" | grep -qi 'application/json'
+          done
+          # 配置 PROOFMESH_VERIFIER_UPSTREAM 时：12 条 POST /v1/* -> 502，非 POST -> 405 Allow: POST，其余 /v1/* -> JSON 404
+          docker run -d --rm --name daemon-ci-verifier -p 127.0.0.1:18081:8080 \
+            -e PROOFMESH_UPSTREAM=127.0.0.1:9 \
+            -e PROOFMESH_VERIFIER_UPSTREAM=127.0.0.1:9 proofmesh-daemon:ci
+          for attempt in $(seq 1 20); do
+            code="$(curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:18081/healthz || true)"
+            [ "$code" = "200" ] && break
+            sleep 1
+          done
+          test "$code" = "200"
+          for p in /v1/capacity /v1/resource-claim /v1/start /v1/decline /v1/claim /v1/payload /v1/runner-payload /v1/renew /v1/complete /v1/enroll /v1/draft/enroll /v1/draft/plan; do
+            test "$(curl -s -m 5 -X POST -d '{}' -o /dev/null -w '%{http_code}' "http://127.0.0.1:18081${p}")" = "502"
+            h405="$(curl -sS -m 5 -D - -o /dev/null "http://127.0.0.1:18081${p}")"
+            printf '%s\n' "$h405" | grep -Eqi '^HTTP/.* 405'
+            printf '%s\n' "$h405" | grep -Eqi '^allow:.*POST'
+          done
+          for p in /v1/stats /v1/status /v1/enqueue /v1/enqueue-lean /v1/enqueue-runner /v1/workers/unquarantine; do
+            test "$(curl -s -m 5 -X POST -d '{}' -o /dev/null -w '%{http_code}' "http://127.0.0.1:18081${p}")" = "404"
+          done
+          # IPv6 bracketed verifier upstream 同样被接受，多行非法值必须 exit 2 拒绝启动
+          docker run -d --rm --name daemon-ci-ipv6 -p 127.0.0.1:18082:8080 \
+            -e PROOFMESH_UPSTREAM=127.0.0.1:9 \
+            -e 'PROOFMESH_VERIFIER_UPSTREAM=[::1]:9' proofmesh-daemon:ci
+          for attempt in $(seq 1 20); do
+            code="$(curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:18082/healthz || true)"
+            [ "$code" = "200" ] && break
+            sleep 1
+          done
+          test "$code" = "200"
+          test "$(curl -s -m 5 -X POST -d '{}' -o /dev/null -w '%{http_code}' http://127.0.0.1:18082/v1/runner-payload)" = "502"
+          set +e
+          docker run --rm -e PROOFMESH_VERIFIER_UPSTREAM="$(printf '127.0.0.1:9\nevil:80')" proofmesh-daemon:ci
+          bad_rc=$?
+          set -e
+          test "$bad_rc" = "2"
       - name: 构建原生 Host 镜像
         run: |
           docker buildx build --load --file daemon/host/Dockerfile \

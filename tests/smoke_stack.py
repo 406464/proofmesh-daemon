@@ -22,35 +22,149 @@ def require(condition, message):
 
 
 def check_web(port, token):
-    def get(path, expected=200, bearer=None):
+    def request(method, path, expected=200, bearer=None, extra_headers=None):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         try:
-            headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
-            conn.request("GET", path, headers=headers)
+            headers = dict(extra_headers or {})
+            if bearer:
+                headers["Authorization"] = f"Bearer {bearer}"
+            body_bytes = b"{}" if method == "POST" else None
+            if body_bytes is not None and "Content-Type" not in headers:
+                headers["Content-Type"] = "application/json"
+            conn.request(method, path, body=body_bytes, headers=headers)
             response = conn.getresponse()
-            require(response.status == expected,
-                    f"{path} expected HTTP {expected}, got {response.status}")
+            if expected is not None:
+                require(response.status == expected,
+                        f"{method} {path} expected HTTP {expected}, got {response.status}")
             body = response.read()
-            if path.startswith("/api/"):
-                payload = json.loads(body)
-                require(isinstance(payload, dict), f"{path} did not return a JSON object")
-                return payload
-            if path == "/join":
-                require(response.headers.get_content_type() == "text/html" and
-                        b"<html" in body.lower(), "/join did not serve HTML")
+            return response.status, response.headers, body
         except (OSError, http.client.HTTPException, ValueError) as exc:
-            raise SmokeError(f"GET {path} failed ({type(exc).__name__})") from None
+            raise SmokeError(f"{method} {path} failed ({type(exc).__name__})") from None
         finally:
             conn.close()
 
-    get("/healthz")
-    get("/join")
-    denied = get("/api/health", 401)
+    def check_security_headers(headers, label):
+        require(headers.get("X-Content-Type-Options") == "nosniff",
+                f"{label} missing X-Content-Type-Options: nosniff")
+        require(headers.get("X-Frame-Options") == "DENY",
+                f"{label} missing X-Frame-Options: DENY")
+        require(headers.get("Referrer-Policy") == "strict-origin-when-cross-origin",
+                f"{label} missing Referrer-Policy")
+        require(bool(headers.get("Permissions-Policy")),
+                f"{label} missing Permissions-Policy")
+        csp = headers.get("Content-Security-Policy") or ""
+        require("default-src 'self'" in csp and "frame-ancestors 'none'" in csp,
+                f"{label} missing expected Content-Security-Policy")
+        require(headers.get("Server") is None,
+                f"{label} leaked Server header")
+
+    def get_json(path, expected=200, bearer=None):
+        _, headers, body = request("GET", path, expected=expected, bearer=bearer)
+        check_security_headers(headers, f"GET {path}")
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            raise SmokeError(f"GET {path} did not return valid JSON") from None
+        require(isinstance(payload, dict), f"{path} did not return a JSON object")
+        return payload
+
+    _, healthz_headers, _ = request("GET", "/healthz", expected=200)
+    check_security_headers(healthz_headers, "GET /healthz")
+
+    _, join_headers, join_body = request("GET", "/join", expected=200)
+    check_security_headers(join_headers, "GET /join")
+    require(join_headers.get_content_type() == "text/html" and b"<html" in join_body.lower(),
+            "/join did not serve HTML")
+    require("no-store" in (join_headers.get("Cache-Control") or "").lower(),
+            "/join missing Cache-Control: no-store")
+
+    # Blocked internal/metrics routes and unknown probes must return 404 (not SPA HTML).
+    for blocked in (
+        "/metrics",
+        "/internal",
+        "/internal/verifiers/quarantine",
+        "/openapi.json",
+        "/deep/route",
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-authorization-server",
+        "/client.pyz",
+        "/client-bundle.json",
+    ):
+        _, blocked_headers, _ = request("GET", blocked, expected=404)
+        check_security_headers(blocked_headers, f"GET {blocked}")
+
+    # Default 3-service stack leaves PROOFMESH_VERIFIER_UPSTREAM unset: all /v1/*
+    # routes must return JSON 404 (never SPA HTML).
+    for method, path in (
+        ("POST", "/v1/capacity"),
+        ("POST", "/v1/resource-claim"),
+        ("POST", "/v1/start"),
+        ("POST", "/v1/decline"),
+        ("POST", "/v1/claim"),
+        ("POST", "/v1/payload"),
+        ("POST", "/v1/runner-payload"),
+        ("POST", "/v1/renew"),
+        ("POST", "/v1/complete"),
+        ("POST", "/v1/enroll"),
+        ("POST", "/v1/draft/enroll"),
+        ("POST", "/v1/draft/plan"),
+        ("GET", "/v1/stats"),
+    ):
+        _, v1_headers, v1_body = request(method, path, expected=404)
+        check_security_headers(v1_headers, f"{method} {path}")
+        require(v1_headers.get_content_type() == "application/json",
+                f"{method} {path} did not return application/json")
+        require("no-store" in (v1_headers.get("Cache-Control") or "").lower(),
+                f"{method} {path} missing Cache-Control: no-store")
+        try:
+            v1_payload = json.loads(v1_body)
+        except ValueError:
+            raise SmokeError(f"{method} {path} returned invalid JSON") from None
+        require(v1_payload.get("error") == "verifier_not_configured",
+                f"{method} {path} unexpected error payload")
+
+    # /auth/github/account Accept negotiation: HTML GET -> SPA, non-HTML GET & POST -> Host.
+    _, acct_html_headers, acct_html_body = request(
+        "GET", "/auth/github/account", expected=200,
+        extra_headers={"Accept": "text/html,application/xhtml+xml"},
+    )
+    check_security_headers(acct_html_headers, "GET /auth/github/account (HTML)")
+    require(acct_html_headers.get_content_type() == "text/html"
+            and b"<html" in acct_html_body.lower(),
+            "GET /auth/github/account (Accept: text/html) did not serve SPA HTML")
+    require("no-store" in (acct_html_headers.get("Cache-Control") or "").lower(),
+            "GET /auth/github/account (HTML) missing Cache-Control: no-store")
+    require("accept" in (acct_html_headers.get("Vary") or "").lower(),
+            "GET /auth/github/account (HTML) missing Vary: Accept")
+
+    for method, extra_headers in (
+        ("GET", {"Accept": "application/json"}),
+        ("POST", {"Accept": "application/json"}),
+    ):
+        _, acct_api_headers, _ = request(
+            method, "/auth/github/account", expected=None, extra_headers=extra_headers,
+        )
+        check_security_headers(acct_api_headers, f"{method} /auth/github/account (API)")
+        require(acct_api_headers.get_content_type() != "text/html",
+                f"{method} /auth/github/account (API) unexpectedly served HTML")
+        require("no-store" in (acct_api_headers.get("Cache-Control") or "").lower(),
+                f"{method} /auth/github/account (API) missing Cache-Control: no-store")
+        require("accept" in (acct_api_headers.get("Vary") or "").lower(),
+                f"{method} /auth/github/account (API) missing Vary: Accept")
+
+    # Root installer redirects must pass through to Host (never serve SPA HTML).
+    for installer in ("/install.sh", "/install.ps1"):
+        status, inst_headers, _ = request("GET", installer, expected=None)
+        check_security_headers(inst_headers, f"GET {installer}")
+        require(not (status == 200 and inst_headers.get_content_type() == "text/html"),
+                f"GET {installer} unexpectedly served SPA HTML")
+
+    denied = get_json("/api/health", 401)
     require(denied.get("error") == "bearer token required", "unexpected auth error")
-    health = get("/api/health", bearer=token)
+    health = get_json("/api/health", bearer=token)
     require(health.get("ok") is True and health.get("api_mode") == "headless" and
             health.get("database_backend") == "postgresql", "unexpected Host health JSON")
-    runtime = get("/api/runtime", bearer=token)
+    runtime = get_json("/api/runtime", bearer=token)
     require(runtime.get("client_artifacts_hosted") is False,
             "default stack must not advertise unserved client artifacts")
 
@@ -95,6 +209,9 @@ def main():
     def host(*args, timeout=15):
         return compose(f"host {args[0]}", "exec", "-T", "host", *args, timeout=timeout).stdout
 
+    def web(*args, timeout=15):
+        return compose(f"web {args[0]}", "exec", "-T", "web", *args, timeout=timeout).stdout
+
     def sql(statement):
         return compose("psql", "exec", "-T", "db", "psql", "-XAtq", "-U", "proofmesh",
                        "-d", "proofmesh", "-v", "ON_ERROR_STOP=1", stdin=statement.encode()).stdout
@@ -109,6 +226,7 @@ def main():
                 "expected a published loopback port")
 
         require(host("id", "-u").strip() == b"1000", "Host must run as UID 1000")
+        require(web("id", "-u").strip() == b"1000", "Web must run as UID 1000")
         modes = host("stat", "-c", "%u:%a", "/state", "/state/host.token")
         require(modes.splitlines() == [b"1000:700", b"1000:600"], "invalid state owner or mode")
         token = host("cat", "/state/host.token").strip()

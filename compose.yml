@@ -70,6 +70,7 @@ services:
       - host
     environment:
       PROOFMESH_UPSTREAM: host:8788
+      PROOFMESH_VERIFIER_UPSTREAM: ${PROOFMESH_VERIFIER_UPSTREAM:-}
     ports:
       - "${PROOFMESH_BIND:-127.0.0.1}:${PROOFMESH_PORT:-8080}:8080"
     healthcheck:
