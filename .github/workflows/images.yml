@@ -25,7 +25,7 @@ permissions:
 
 concurrency:
   group: console-image-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   plan:
@@ -78,6 +78,7 @@ jobs:
   build:
     name: build (${{ matrix.arch }})
     needs: plan
+    if: github.ref == 'refs/heads/main' && github.repository == 'ProofMesh-org/proofmesh-daemon'
     strategy:
       fail-fast: false
       matrix:
@@ -138,7 +139,9 @@ jobs:
 
   publish:
     needs: [plan, build]
+    if: github.ref == 'refs/heads/main' && github.repository == 'ProofMesh-org/proofmesh-daemon'
     runs-on: ubuntu-24.04
+    environment: release-ghcr
     permissions:
       contents: read
       packages: write
