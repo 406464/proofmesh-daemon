@@ -264,6 +264,17 @@ class BootstrapAdversarialTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), data)
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
 
+    def test_outer_whitespace_is_rejected_without_repair(self):
+        path = self.state / "host.token"
+        for data in (b"  legacy-token  \n", b" legacy-token\n", b"legacy-token \n"):
+            with self.subTest(data=data):
+                path.write_bytes(data)
+                path.chmod(0o600)
+                with self.assertRaises(ValueError):
+                    BOOTSTRAP.ensure_host_token(self.state)
+                self.assertEqual(path.read_bytes(), data)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
     def test_existing_read_only_or_executable_token_is_normalized(self):
         path = self.state / "host.token"
         path.write_bytes(b"existing\n")

@@ -82,6 +82,8 @@ def _validate_existing(directory_fd: int) -> bool:
                 raise ValueError("host.token must be UTF-8") from None
         if not text.strip() or not text.isprintable():
             raise ValueError("host.token must contain one nonblank printable line")
+        if text != text.strip():
+            raise ValueError("host.token must not start or end with whitespace")
         if stat.S_IMODE(info.st_mode) != 0o600:
             os.fchmod(descriptor, 0o600)
             os.fsync(descriptor)
