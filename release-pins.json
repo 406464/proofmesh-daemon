@@ -2,6 +2,6 @@
   "schema_version": 1,
   "engine_commit": "42f7ba38ac8bab770290655664d4553bd2bb08de",
   "web_commit": "0b148b2ee09fb49943c45d24f083edba29065155",
-  "verifier_commit": "8326f0fa2203b42ac2ff0449cdf1d2b36f32a991",
+  "verifier_commit": "06ec835e99b19d0627fbf63103cc543b70f5e35a",
   "client_commit": "c3f8c4c2c7634311c18f29d0d3996044d4e67958"
 }
