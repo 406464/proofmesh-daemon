@@ -1,8 +1,9 @@
 name: Console image
 
-# Builds the ProofMesh console image from a proofmesh-web checkout and publishes
-# it as linux/amd64 + linux/arm64 (plan S8 / DAEMON-9). The recipe lives here; the
-# source lives in proofmesh-web, so the workflow checks both out.
+# Builds the ProofMesh console image from the pinned proofmesh-web commit in
+# release-pins.json and publishes it as native linux/amd64 + linux/arm64
+# (plan S8 / DAEMON-9). The recipe lives here; the source lives in proofmesh-web,
+# so the workflow checks both out.
 #
 # Image: ghcr.io/<owner>/proofmesh-daemon:web-<web-commit>
 #        ghcr.io/<owner>/proofmesh-daemon:web-latest
@@ -16,68 +17,171 @@ on:
     branches: [main]
     paths:
       - 'web/**'
+      - 'release-pins.json'
       - '.github/workflows/images.yml'
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: console-image-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  publish:
-    runs-on: ubuntu-latest
+  plan:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      full_commit: ${{ steps.ref.outputs.full_commit }}
+      commit: ${{ steps.ref.outputs.commit }}
+      version: ${{ steps.ref.outputs.version }}
+      owner: ${{ steps.ref.outputs.owner }}
+      image: ${{ steps.ref.outputs.image }}
+      tag: ${{ steps.ref.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: daemon
+          persist-credentials: false
 
-      - uses: actions/checkout@v4
+      - name: Read pinned proofmesh-web commit from release-pins.json
+        id: pins
+        run: |
+          set -euo pipefail
+          web_commit="$(jq -er '.web_commit | select(type == "string" and test("^[0-9a-f]{40}$"))' daemon/release-pins.json)"
+          echo "web_commit=${web_commit}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ProofMesh-org/proofmesh-web
-          ref: dev
+          ref: ${{ steps.pins.outputs.web_commit }}
           path: web-src
+          persist-credentials: false
 
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
+      - id: ref
+        run: |
+          set -euo pipefail
+          full_commit="$(git -C web-src rev-parse HEAD)"
+          test "$full_commit" = "${{ steps.pins.outputs.web_commit }}"
+          commit="$(git -C web-src rev-parse --short=12 HEAD)"
+          version="$(jq -er '.version | select(type == "string" and length > 0)' web-src/package.json)"
+          # GHCR requires a lowercase repository name; the org name is not.
+          owner="$(printf '%s' '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          echo "full_commit=${full_commit}" >> "$GITHUB_OUTPUT"
+          echo "tag=web-${commit}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
+          echo "owner=${owner}" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${owner}/proofmesh-daemon" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/login-action@v3
+  build:
+    name: build (${{ matrix.arch }})
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: daemon
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ProofMesh-org/proofmesh-web
+          ref: ${{ needs.plan.outputs.full_commit }}
+          path: web-src
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - id: ref
-        run: |
-          commit="$(git -C web-src rev-parse --short=12 HEAD)"
-          version="$(node -p "require('./web-src/package.json').version")"
-          # GHCR requires a lowercase repository name; the org name is not.
-          owner="$(printf '%s' '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
-          echo "tag=web-${commit}" >> "$GITHUB_OUTPUT"
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
-          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
-          echo "owner=${owner}" >> "$GITHUB_OUTPUT"
-
-      - uses: docker/build-push-action@v6
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: web-src
           file: daemon/web/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ghcr.io/${{ steps.ref.outputs.owner }}/proofmesh-daemon:${{ steps.ref.outputs.tag }}
-            ghcr.io/${{ steps.ref.outputs.owner }}/proofmesh-daemon:web-latest
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=${{ needs.plan.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           build-args: |
             DAEMON_VERSION=${{ github.sha }}
-            WEB_VERSION=${{ steps.ref.outputs.version }}
-            WEB_COMMIT=${{ steps.ref.outputs.commit }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+            WEB_VERSION=${{ needs.plan.outputs.version }}
+            WEB_COMMIT=${{ needs.plan.outputs.commit }}
+          cache-from: type=gha,scope=console-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=console-${{ matrix.arch }}
+
+      - name: Record native digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/digest"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digest
+
+  publish:
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish multi-arch console image tags
+        env:
+          IMAGE: ${{ needs.plan.outputs.image }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          amd64_digest="$(tr -d '\r\n' < digest-amd64/digest)"
+          arm64_digest="$(tr -d '\r\n' < digest-arm64/digest)"
+          [[ "$amd64_digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          [[ "$arm64_digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          docker buildx imagetools create \
+            -t "${IMAGE}:${TAG}" \
+            -t "${IMAGE}:web-latest" \
+            "${IMAGE}@${amd64_digest}" \
+            "${IMAGE}@${arm64_digest}"
 
       - name: Record the published digest
+        env:
+          IMAGE: ${{ needs.plan.outputs.image }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          WEB_VERSION: ${{ needs.plan.outputs.version }}
+          WEB_COMMIT: ${{ needs.plan.outputs.commit }}
         run: |
-          echo "published ${{ steps.ref.outputs.tag }} (web ${{ steps.ref.outputs.version }}, commit ${{ steps.ref.outputs.commit }})" \
-            >> "$GITHUB_STEP_SUMMARY"
-          echo "architectures: linux/amd64, linux/arm64" >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          index_digest="$(docker buildx imagetools inspect "${IMAGE}:${TAG}" --format '{{json .Manifest}}' | jq -r .digest)"
+          [[ "$index_digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          {
+            echo "published ${TAG} (web ${WEB_VERSION}, commit ${WEB_COMMIT}, index ${index_digest})"
+            echo "architectures: linux/amd64, linux/arm64"
+          } >> "$GITHUB_STEP_SUMMARY"

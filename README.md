@@ -28,12 +28,13 @@ ProofMesh 的**服务端打包与部署**仓：镜像、compose 编排、entrypo
 
 ## 镜像
 
-在本仓旁准备 [Engine](https://github.com/ProofMesh-org/ProofMesh/tree/120c92f0053fba1040dfe200c4a6f2631e2a315b) 和 [Web](https://github.com/ProofMesh-org/proofmesh-web/tree/dev) 两个源码目录。下方示例与 CI 使用相同的 Engine 提交。已有检出目录时，确认版本即可。所有构建命令在 daemon 仓库根目录执行。
+在本仓旁准备 [Engine](https://github.com/ProofMesh-org/ProofMesh/tree/42f7ba38ac8bab770290655664d4553bd2bb08de) 和 [Web](https://github.com/ProofMesh-org/proofmesh-web/tree/0b148b2ee09fb49943c45d24f083edba29065155) 两个源码目录。下方示例与 `release-pins.json` 及 CI 使用相同的固定提交。已有检出目录时，确认版本即可。所有构建命令在 daemon 仓库根目录执行。
 
 ```sh
-git clone --filter=blob:none --branch dev --single-branch https://github.com/ProofMesh-org/ProofMesh.git ../ProofMesh
-git -C ../ProofMesh switch --detach 120c92f0053fba1040dfe200c4a6f2631e2a315b
-git clone --depth 1 --branch dev https://github.com/ProofMesh-org/proofmesh-web.git ../proofmesh-web
+git clone --filter=blob:none --branch main --single-branch https://github.com/ProofMesh-org/ProofMesh.git ../ProofMesh
+git -C ../ProofMesh switch --detach 42f7ba38ac8bab770290655664d4553bd2bb08de
+git clone --filter=blob:none --branch main --single-branch https://github.com/ProofMesh-org/proofmesh-web.git ../proofmesh-web
+git -C ../proofmesh-web switch --detach 0b148b2ee09fb49943c45d24f083edba29065155
 
 docker buildx build --load -f host/Dockerfile --build-context daemon=. \
   --build-arg ENGINE_COMMIT="$(git -C ../ProofMesh rev-parse HEAD)" \
@@ -98,9 +99,9 @@ docker compose up -d --wait
 
 **管理已有成员令牌**需要显式启用 `admin-control`，默认关闭。Engine 4 的 `/api/admin/tokens` 支持查询，相关子路由可撤销令牌或调整信任状态。启用该路由组不会提供成员令牌签发功能。请先限制管理接口的访问范围，再按以下步骤启用。
 
-1. 在 `.env` 的 `PROOFMESH_RUST_ROUTES` 列表中追加 `admin-control`，保留原有路由。首次设置可参考 `.env.example`。若镜像已设置更高优先级的 `PROOFMESH_CAPABILITIES`，请修改该列表。
-2. 若原值为 `none`，请用所需的完整列表替换它。`none` 只能单独使用。保留健康检查所需的 `health`。
-3. 使用下方对应数据库的更新命令重建 Host 容器。详见 [Engine 路由配置](https://github.com/ProofMesh-org/ProofMesh/blob/dev/docs/HOST_CONFIG_REFERENCE.md)。
+1. 在 `.env` 中设置 `PROOFMESH_CAPABILITIES=core,admin-control`（默认值为 `core`）。首次设置可参考 `.env.example`。
+2. 若原值为 `none`，请用所需的完整能力列表替换它。`none` 只能单独使用。保留健康检查所需的 `health`（包含在 `core` 中）。
+3. 使用下方对应数据库的更新命令重建 Host 容器。详见 [Engine 路由配置](https://github.com/ProofMesh-org/ProofMesh/blob/main/docs/HOST_CONFIG_REFERENCE.md)。
 
 ### 外接数据库
 
@@ -121,7 +122,7 @@ docker compose up -d --no-deps host web
 
 已安装 v3 Python 包时，也可运行 `python -m proofmesh_client login --url "$PROOFMESH_URL" --install verifier`，其中 `PROOFMESH_URL` 为目标 HTTPS 站点。安装器通过容器环境变量传入个人凭据，拥有 Docker 管理权限的人可见。请限制对 Docker 和渲染后配置的访问。
 
-环境要求见客户端[兼容矩阵](https://github.com/ProofMesh-org/proofmesh-client/blob/main/docs/COMPATIBILITY.md)。维护者可参考 Engine 的 [deploy/verifier 模板](https://github.com/ProofMesh-org/ProofMesh/tree/dev/deploy/verifier)。不同版本的 `PM_VERIFY_LEAN_MEMORY_MB` 默认值可能不同，请以所用安装器内置的模板为准。
+环境要求见客户端[兼容矩阵](https://github.com/ProofMesh-org/proofmesh-client/blob/main/docs/COMPATIBILITY.md)。维护者可参考 Engine 的 [deploy/verifier 模板](https://github.com/ProofMesh-org/ProofMesh/tree/main/deploy/verifier)。不同版本的 `PM_VERIFY_LEAN_MEMORY_MB` 默认值可能不同，请以所用安装器内置的模板为准。
 
 ### 从旧版独立 verifier 升级
 
@@ -152,16 +153,17 @@ docker compose up -d --no-deps host web
 
 ## 成员客户端制品
 
-Compose 将 `artifacts` 卷只读挂到 Host 的 `/artifacts`，并设置 `PROOFMESH_CLIENT_ARTIFACTS_DIR`。当前 Engine 的 `dev` 分支未读取该路径。默认的 Web 镜像也只提供控制台，因而 `PROOFMESH_RUST_CLIENT_ARTIFACTS` 默认为 `false`。要在同一站点分发客户端，请先在边缘代理配置安装包、清单与校验文件的静态路由，核实返回的是对应制品，再设为 `true`。
+默认的 Web 镜像只提供控制台，不包含成员客户端安装包，因而 `PROOFMESH_RUST_CLIENT_ARTIFACTS` 默认为 `false`。要在同一站点分发客户端，请先在边缘代理配置安装包、清单与校验文件的静态路由，核实返回的是对应制品，再设为 `true`。
 
 ## 健康检查
 
-Host 的探针在容器内从 `/state/host.token` 读取管理令牌，直接请求 `http://127.0.0.1:8788/api/health`。仅 HTTP 200 视为健康。探针不跟随重定向，令牌不会出现在命令行。Compose 需要镜像内的 `python` 和 `/opt/proofmesh/host/healthcheck.py`，使用旧版或自备镜像前请核实。Web 的 `/healthz` 由 Caddy 直接响应，单独检查该路径无法确认上游 API 是否可用。
+Host 的探针在容器内从 `/state/host.token` 读取管理令牌，按 `PROOFMESH_RUST_BIND` 动态解析本机目标地址与端口（默认 `127.0.0.1:8788`，`0.0.0.0` 映射至 `127.0.0.1`，`::` 映射至 `::1`）并请求 `/api/health`。仅 HTTP 200 视为健康。探针不跟随重定向，令牌不会出现在命令行。Compose 需要镜像内的 `python` 和 `/opt/proofmesh/host/healthcheck.py`，使用旧版或自备镜像前请核实。Web 的 `/healthz` 由 Caddy 直接响应，单独检查该路径无法确认上游 API 是否可用。
 
 ## 目录结构
 
 ```
 compose.yml            服务端栈：db + host + web（不含独立草稿服务）
+release-pins.json      上游 Engine / Web / Verifier / Client 固定 40 位提交清单
 web/Dockerfile         daemon-web：构建控制台并用 Caddy 托管
 host/Dockerfile        编译原生 pm-host，打包非 root 运行环境
 host/entrypoint.sh     执行原生迁移、引导凭据并启动 pm-host

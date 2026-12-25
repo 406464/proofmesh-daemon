@@ -38,11 +38,10 @@ services:
       PROOFMESH_DATABASE_URL: ${PROOFMESH_DATABASE_URL:-postgresql://${POSTGRES_USER:-proofmesh}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-proofmesh}}
       PROOFMESH_DB_WAIT_SECONDS: ${PROOFMESH_DB_WAIT_SECONDS:-60}
       PROOFMESH_STATE_DIR: /state
-      PROOFMESH_CLIENT_ARTIFACTS_DIR: /artifacts
       # 控制面只监听容器网络，TLS 与对外域名由 web/边缘处理。
       PROOFMESH_RUST_BIND: 0.0.0.0:8788
       PROOFMESH_RUST_ALLOW_PUBLIC_BIND: "1"
-      PROOFMESH_RUST_ROUTES: ${PROOFMESH_RUST_ROUTES:-health,runtime,live,tiers,notices,tasks,metrics,mcp,planner}
+      PROOFMESH_CAPABILITIES: ${PROOFMESH_CAPABILITIES:-core}
       # 当前 Web 只托管控制台。仅在站点实际提供客户端安装包后开启。
       PROOFMESH_RUST_CLIENT_ARTIFACTS: ${PROOFMESH_RUST_CLIENT_ARTIFACTS:-false}
       PROOFMESH_ORIGIN: ${PROOFMESH_ORIGIN:-}
@@ -54,7 +53,6 @@ services:
     volumes:
       # state 是 Host 私有卷，唯一内容是 host.token（0600）。不得挂给任何其它服务。
       - state:/state
-      - artifacts:/artifacts:ro
     healthcheck:
       # 容器内读取 Host 令牌并直连本机，凭据不进入命令行或其他服务。
       test: ["CMD", "python", "/opt/proofmesh/host/healthcheck.py"]
@@ -70,6 +68,7 @@ services:
       - host
     environment:
       PROOFMESH_UPSTREAM: host:8788
+      PROOFMESH_VERIFIER_UPSTREAM: ${PROOFMESH_VERIFIER_UPSTREAM:-}
     ports:
       - "${PROOFMESH_BIND:-127.0.0.1}:${PROOFMESH_PORT:-8080}:8080"
     healthcheck:
@@ -84,5 +83,3 @@ volumes:
   # Host 私有卷：仅 host.token（0600），由 entrypoint 首启生成并打印一次。
   # 不挂给 web，也不挂给任何独立部署的 verifier。
   state: {}
-  # 成员客户端制品（install.sh / client.pyz），以卷挂载提供、不烘进镜像。
-  artifacts: {}
