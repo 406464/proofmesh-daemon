@@ -24,7 +24,7 @@ ProofMesh 的**服务端打包与部署**仓：镜像、compose 编排、entrypo
 
 - 默认启动 `db`、`host`、`web`。使用现有 PostgreSQL 时请按[外接数据库](#外接数据库)的步骤只启动后两个服务。
 - **控制台与 Host 同源**：`web` 同时托管静态资源并反代 API，TLS 由前置边缘代理终止。
-- **独立验证节点**由用户在自己的设备上安装。默认栈不包含 verifier 或独立草稿服务，参见[客户端接入步骤](#独立验证节点verifier)。
+- **独立验证节点**由用户在自己的设备上安装。默认栈不包含 verifier 或独立验证服务，参见[客户端接入步骤](#独立验证节点)。
 
 ## 镜像
 
@@ -52,7 +52,7 @@ Daemon CI 在原生 AMD64 和 ARM64 运行器上构建两个镜像并执行[完�
 
 - **Host 管理令牌**保存在 `/state/host.token`（`0600`），状态目录权限为 `0700`。Compose 仅将 `state` 卷挂给 Host。宿主机管理员和拥有 Docker 管理权限的人员仍可读取卷或容器日志。
 - **成员令牌**由站点的账号和设备授权流程管理。引导脚本不生成成员名册或验证节点凭据。
-- **草稿服务个人凭据**由 Client v3 安装器管理，与 Host 管理令牌分开保存。不要将 Host 管理令牌或 GitHub PAT 填入验证节点配置，也不要将草稿凭据写入本仓的 `.env`。
+- **独立验证节点凭据**由 Client 安装器（`proofmesh-client`）管理，与 Host 管理令牌分开保存。不要将 Host 管理令牌或 GitHub PAT 填入验证节点配置，也不要将验证节点凭据写入本仓的 `.env`。
 
 ## 首次启动
 
@@ -86,7 +86,7 @@ docker run --rm -p 127.0.0.1:8080:8080 proofmesh-daemon:web-local
 - `PROOFMESH_WEB_IMAGE` 默认取 `ghcr.io/proofmesh-org/proofmesh-daemon:web-latest`；本地示例改为 `proofmesh-daemon:web-local`。
 - `PROOFMESH_BIND` / `PROOFMESH_PORT` 决定 `web` 发布到宿主机的地址与端口（默认 `127.0.0.1:8080`），也决定首启提示里的控制台地址。
 - 有前置 HTTPS 反代时，用 `PROOFMESH_ORIGIN` 设置公开站点的 origin，例如 `https://proofmesh.example`；若希望首启提示显示与邀请链接不同的地址，再设 `PROOFMESH_PUBLIC_URL`。
-- verifier 不在这份配置里：需要验证算力的节点按[独立验证节点](#独立验证节点verifier)在各自机器上部署。
+- verifier 不在这份配置里：需要验证算力的节点按[独立验证节点](#独立验证节点)在各自机器上部署。
 
 镜像就绪后，先校验 Compose 配置，再启动。
 
@@ -116,11 +116,11 @@ docker compose up -d --no-deps host web
 
 ## 独立验证节点（verifier）
 
-1. 确认目标 v3 HTTPS 站点已启用 GitHub 设备授权、账号绑定与激活流程，并已部署独立草稿服务。仅启动本仓的三服务栈无法提供完整接入条件。
-2. 在自己的设备上按[官方客户端说明](https://github.com/ProofMesh-org/proofmesh-client#独立验证节点verifier)运行安装器，选择菜单 **4**，按提示完成授权、账号绑定与激活。安装器管理草稿服务个人凭据与本机 Compose 配置。
-3. 等待安装器完成 Lean 自检。普通志愿者以 `draft_verifier` 身份参与草稿验证，自检通过不会授予可信签署权限。
+1. 确认目标 HTTPS 站点已启用独立验证服务（`/v1/enroll`，兼容回退 `/v1/draft/enroll`）；站点是否具备各身份的签发条件，以[官方客户端说明](https://github.com/ProofMesh-org/proofmesh-client#独立验证节点)的「独立验证节点」一节为准。仅启动本仓的三服务栈无法提供完整接入条件。
+2. 在自己的设备上按同一说明运行安装器，选择菜单 **4**，按提示完成 GitHub 授权。安装器管理验证节点凭据与本机 Compose 配置。
+3. 等待安装器完成 Lean 自检。默认以 `draft_verifier` 身份只接草稿；启用统一接入的站点，管理员可对现有令牌授予可信权限，容器通过自检与负向探针后承接正式 L1，取消授权自动退回草稿、无需重装或更换令牌。专注重档位的 Worker 按 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier) 的说明独立配置。
 
-已安装 v3 Python 包时，也可运行 `python -m proofmesh_client login --url "$PROOFMESH_URL" --install verifier`，其中 `PROOFMESH_URL` 为目标 HTTPS 站点。安装器通过容器环境变量传入个人凭据，拥有 Docker 管理权限的人可见。请限制对 Docker 和渲染后配置的访问。
+已安装 `proofmesh-client` 时，也可运行 `python -m proofmesh_client login --url "$PROOFMESH_URL" --install verifier`，其中 `PROOFMESH_URL` 为目标 HTTPS 站点。安装器不通过明文环境变量传凭据，而是以 `PM_VERIFY_WORKER_TOKEN_FILE=/run/secrets/draft_pat` 挂载：优先以只读文件 secret 直接绑定（Mode A），不可读时改用外部命名卷 `<project>_pm_draft_pat`（Mode B，卷内权限 `0400`）。拥有 Docker 管理权限的人仍可读取卷或容器配置，请限制对 Docker 和渲染后配置的访问。
 
 环境要求见客户端[兼容矩阵](https://github.com/ProofMesh-org/proofmesh-client/blob/main/docs/COMPATIBILITY.md)。维护者可参考 Engine 的 [deploy/verifier 模板](https://github.com/ProofMesh-org/ProofMesh/tree/main/deploy/verifier)。不同版本的 `PM_VERIFY_LEAN_MEMORY_MB` 默认值可能不同，请以所用安装器内置的模板为准。
 
@@ -162,7 +162,7 @@ Host 的探针在容器内从 `/state/host.token` 读取管理令牌，按 `PROO
 ## 目录结构
 
 ```
-compose.yml            服务端栈：db + host + web（不含独立草稿服务）
+compose.yml            服务端栈：db + host + web（不含独立验证服务）
 release-pins.json      上游 Engine / Web / Verifier / Client 固定 40 位提交清单
 web/Dockerfile         daemon-web：构建控制台并用 Caddy 托管
 host/Dockerfile        编译原生 pm-host，打包非 root 运行环境
