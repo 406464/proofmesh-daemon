@@ -114,6 +114,10 @@ def main():
         token = host("cat", "/state/host.token").strip()
         require(re.fullmatch(rb"[A-Za-z0-9_-]+", token), "missing or malformed Host token")
         require(previous is None or previous == token, "Host token changed on recreation")
+        host("pm-host", "--check-migrations", timeout=30)
+        # HTTP checks send the real smoke token as a bearer credential, so run them
+        # before reading logs: web/host/db logs must not disclose it afterwards either.
+        check_web(int(port), token.decode("ascii"))
         expected = 1 if previous is None else 0
         # 凭据只允许出现在 host 的首次启动提示里：web/db 以及重建后的任何服务日志都不得出现。
         for service in ("host", "web", "db"):
@@ -124,8 +128,6 @@ def main():
             if service == "host":
                 require(output.count("已生成 Host 管理令牌".encode()) == want,
                         f"expected {want} first-run notices")
-        host("pm-host", "--check-migrations", timeout=30)
-        check_web(int(port), token.decode("ascii"))
         return token
 
     marker = secrets.token_hex(16)
