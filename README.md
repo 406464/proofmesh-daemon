@@ -114,7 +114,7 @@ docker compose up -d --no-deps host web
 
 `host` 默认依赖 `db`。省略 `--no-deps` 会同时启动本地数据库。上述命令不会停止已运行的本地数据库，也不会把本地数据复制到外部数据库。Host 启动时仍会对连接串指向的数据库执行 schema 迁移。
 
-## 独立验证节点（verifier）
+## 独立验证节点
 
 1. 确认目标 HTTPS 站点已启用独立验证服务（`/v1/enroll`，兼容回退 `/v1/draft/enroll`）；站点是否具备各身份的签发条件，以[官方客户端说明](https://github.com/ProofMesh-org/proofmesh-client#独立验证节点)的「独立验证节点」一节为准。仅启动本仓的三服务栈无法提供完整接入条件。
 2. 在自己的设备上按同一说明运行安装器，选择菜单 **4**，按提示完成 GitHub 授权。安装器管理验证节点凭据与本机 Compose 配置。
